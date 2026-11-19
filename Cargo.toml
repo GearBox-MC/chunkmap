@@ -1,0 +1,17 @@
+[package]
+name = "mod-chunkmap"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+# The pinned SDK's API crate, fetched into .horizon/sdk/ by any `cargo horizon-mod` command. Any
+# other registry dependency must be pinned with `horizon-launcher native-lock .` before building.
+horizon-mod-api = { path = ".horizon/sdk/api/crates/horizon-mod-api" }
+log = "0.4"
+# zlib inflate for reading the block textures' PNGs from the player's resource packs
+# (MIT OR Zlib OR Apache-2.0).
+miniz_oxide = { version = "=0.8.9", default-features = false, features = ["with-alloc"] }
+
+# The SDK build this mod is made for: `cargo horizon-mod update` moves it.
+[package.metadata.horizon]
+sdk = "dd67b76ff23e28c6d8e21859df600d31572f81a0"
