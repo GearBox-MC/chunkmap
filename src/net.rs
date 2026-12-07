@@ -69,6 +69,9 @@ pub struct ExploreRequest {
 pub const EXPLORE_RUNNING: u8 = 1;
 pub const EXPLORE_DONE: u8 = 2;
 pub const EXPLORE_CANCELLED: u8 = 3;
+/// The server refused the request: one is still running (`wait` 0), or the cooldown has `wait`
+/// seconds left.
+pub const EXPLORE_REFUSED: u8 = 4;
 
 /// Server → client: the explore task's progress (chunks done of total) and structures found.
 #[derive(PayloadCodec, Clone, Default)]
@@ -78,6 +81,8 @@ pub struct ExploreStatus {
     pub done: i32,
     pub total: i32,
     pub structures: i32,
+    /// With [`EXPLORE_REFUSED`]: seconds until the next request is taken (0: one is running).
+    pub wait: i32,
 }
 
 /// Server → client: structure starts found in `dim`: ids, and x, z block pairs.
@@ -88,10 +93,7 @@ pub struct StructureList {
     pub pos: Vec<i32>,
 }
 
-pub const ACT_CLAIM: u8 = 0;
-pub const ACT_UNCLAIM: u8 = 1;
-pub const ACT_FORCE: u8 = 2;
-pub const ACT_UNFORCE: u8 = 3;
+pub use crate::policy::{ACT_CLAIM, ACT_FORCE, ACT_UNCLAIM, ACT_UNFORCE};
 
 /// Client → server: claim / unclaim / force-load / unforce the chunks (x, z pairs, flattened).
 #[derive(PayloadCodec, Clone, Default)]
@@ -101,7 +103,8 @@ pub struct ClaimRequest {
     pub chunks: Vec<i32>,
 }
 
-/// Server → client: the claims of `dim` (x, z pairs, flattened) and the totals and limits.
+/// Server → client: the claims of `dim` (x, z pairs, flattened), which of them are someone
+/// else's, and this player's own totals and per-player limits.
 #[derive(PayloadCodec, Clone, Default)]
 pub struct ClaimSync {
     pub dim: String,
@@ -111,9 +114,12 @@ pub struct ClaimSync {
     pub total_forced: i32,
     pub max_claims: i32,
     pub max_force: i32,
-    /// 0: nothing refused; 1: the claim limit stopped some; 2: the force-load limit did;
-    /// 3: force-loading is unavailable here.
+    /// A `policy::REFUSED_*` code: 0 nothing refused; 1 the claim limit stopped some; 2 the
+    /// force-load limit did; 3 force-loading is unavailable here; 4 some chunks are another
+    /// player's; 5 too many requests; 6 the request named another dimension.
     pub refused: u8,
+    /// Claimed chunks of `dim` that belong to another player (or to nobody).
+    pub foreign: Vec<i32>,
 }
 
 /// Server → client: the player died here.

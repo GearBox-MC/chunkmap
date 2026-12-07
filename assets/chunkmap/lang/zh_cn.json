@@ -12,7 +12,7 @@
   "chunkmap.map.center": "回到我的位置",
   "chunkmap.map.add_waypoint": "新建路径点",
   "chunkmap.map.no_waypoints": "此维度还没有路径点",
-  "chunkmap.map.claims": "已认领 %s/%s   强制加载 %s/%s",
+  "chunkmap.map.claims": "你的认领 %s/%s   强制加载 %s/%s",
   "chunkmap.map.hint": "拖动平移  滚轮缩放  右键：路径点  C 认领  G 网格  W 列表  V 洞穴  PgUp/PgDn/Home 洞穴高度",
   "chunkmap.map.hint_claim": "左键拖动：认领   右键拖动：取消认领   Shift+左键：强制加载   Shift+右键：取消加载   C：完成",
   "chunkmap.dialog.title": "新建路径点",
@@ -68,5 +68,11 @@
   "chunkmap.structure.minecraft.ruined_portal": "废弃传送门",
   "chunkmap.structure.minecraft.buried_treasure": "埋藏的宝藏",
   "chunkmap.structure.minecraft.mineshaft": "废弃矿井",
-  "chunkmap.dialog.teleport": "传送到此路径点"
+  "chunkmap.dialog.teleport": "传送到此路径点",
+  "chunkmap.notice.unavailable": "此处无法强制加载",
+  "chunkmap.notice.not_owner": "部分区块属于其他玩家：只有管理员可以更改",
+  "chunkmap.notice.too_fast": "认领请求过于频繁，请稍候",
+  "chunkmap.notice.wrong_dimension": "只能更改你所在维度的认领",
+  "chunkmap.explore.busy": "已有探索正在进行",
+  "chunkmap.explore.cooldown": "探索冷却中：还需 %s 秒"
 }

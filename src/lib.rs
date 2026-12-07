@@ -17,8 +17,10 @@ mod blockcolor;
 mod client;
 mod colors;
 mod config;
+mod migrate;
 mod net;
 mod png;
+mod policy;
 mod server;
 
 use mod_api::*;

@@ -231,6 +231,8 @@ struct State {
     tiles_version: u64,
     claimed: FxSet<(i32, i32)>,
     forced: FxSet<(i32, i32)>,
+    /// Claimed chunks that are another player's (or nobody's): only an operator may change them.
+    foreign: FxSet<(i32, i32)>,
     totals: (i32, i32),
     limits: (i32, i32),
     claims_v: u64,
@@ -259,8 +261,9 @@ struct State {
     load_queue: Vec<(i32, i32, String, bool)>,
     /// Chunks the server sent this session: newer than any file.
     from_server: FxSet<(i32, i32)>,
-    /// Old-format files whose tiles were moved to the new files: emptied once those are saved.
-    retire: Vec<String>,
+    /// Old-format files whose tiles were moved to the new files: emptied only once every new
+    /// file holding their tiles is written, and never after a failed write.
+    migration: crate::migrate::Migration,
     /// Region files packed and waiting to be written (path → bytes), oldest first: what a
     /// dimension or layer left behind is written over the next seconds, not all at once.
     pending_files: FxMap<String, Vec<u8>>,
@@ -479,13 +482,18 @@ pub fn on_claims(sync: ClaimSync) {
         }
         s.claimed = sync.claimed.chunks_exact(2).map(|p| (p[0], p[1])).collect();
         s.forced = sync.forced.chunks_exact(2).map(|p| (p[0], p[1])).collect();
+        s.foreign = sync.foreign.chunks_exact(2).map(|p| (p[0], p[1])).collect();
         s.totals = (sync.total_claimed, sync.total_forced);
         s.limits = (sync.max_claims, sync.max_force);
         s.claims_v += 1;
         s.map.wanted = true;
         let key = match sync.refused {
-            1 => Some("chunkmap.notice.claim_limit"),
-            2 => Some("chunkmap.notice.force_limit"),
+            crate::policy::REFUSED_CLAIM_LIMIT => Some("chunkmap.notice.claim_limit"),
+            crate::policy::REFUSED_FORCE_LIMIT => Some("chunkmap.notice.force_limit"),
+            crate::policy::REFUSED_UNAVAILABLE => Some("chunkmap.notice.unavailable"),
+            crate::policy::REFUSED_NOT_OWNER => Some("chunkmap.notice.not_owner"),
+            crate::policy::REFUSED_RATE => Some("chunkmap.notice.too_fast"),
+            crate::policy::REFUSED_DIMENSION => Some("chunkmap.notice.wrong_dimension"),
             _ => None,
         };
         if let Some(k) = key {
@@ -685,33 +693,56 @@ fn save_regions(host: &dyn ClientHost, s: &mut State, all: bool) {
         } else {
             break;
         };
-        if let Ok(p) = ConfigPath::new(&path) {
-            let w0 = host.millis();
-            if let Err(e) = host.data_files().write(&p, &bytes) {
-                log::warn!("chunkmap: saving {path} failed: {e:?}");
+        let w0 = host.millis();
+        let ok = match ConfigPath::new(&path) {
+            Ok(p) => match host.data_files().write(&p, &bytes) {
+                Ok(()) => true,
+                Err(e) => {
+                    log::warn!("chunkmap: saving {path} failed: {e:?}");
+                    false
+                }
+            },
+            Err(e) => {
+                log::warn!("chunkmap: bad region path {path}: {e:?}");
+                false
             }
-            let ms = host.millis() - w0;
-            if ms > 5 && !all {
-                log::info!("chunkmap: region write ({} bytes) took {ms} ms", bytes.len());
-            }
+        };
+        s.migration.wrote(&path, ok);
+        let ms = host.millis() - w0;
+        if ms > 5 && !all {
+            log::info!("chunkmap: region write ({} bytes) took {ms} ms", bytes.len());
         }
         writes += 1;
     }
-    // Old files whose tiles are all in new files now: emptied (a file can't be deleted).
-    if s.load_queue.iter().any(|q| q.3) {
+    retire_legacy(host, s, all);
+}
+
+/// Empties the old-format files whose tiles are all written to new files now (a file can't be
+/// deleted). Only after every region write succeeded: after a failed one, the old files stay
+/// as they are and migrate again on the next visit.
+fn retire_legacy(host: &dyn ClientHost, s: &mut State, all: bool) {
+    if s.load_queue.iter().any(|q| q.3) || s.migration.failed() {
         return;
     }
-    while let Some(old) = s.retire.pop() {
-        if let Ok(path) = ConfigPath::new(&old) {
-            let mut empty = REGION_MAGIC.to_vec();
-            empty.extend_from_slice(&[0, 0]);
-            match host.data_files().write(&path, &empty) {
-                Ok(()) => log::info!("chunkmap: migrated {old} to 8x8 region files"),
-                Err(e) => log::warn!("chunkmap: emptying {old} failed: {e:?}"),
-            }
+    let mut ready = s.migration.take_ready();
+    if !all && ready.len() > 1 {
+        // One file a tick while playing; the rest wait their turn.
+        for old in ready.drain(1..) {
+            s.migration.retry(old);
         }
-        if !all {
-            return;
+    }
+    for old in ready {
+        let Ok(path) = ConfigPath::new(&old) else { continue };
+        let mut empty = REGION_MAGIC.to_vec();
+        empty.extend_from_slice(&[0, 0]);
+        match host.data_files().write(&path, &empty) {
+            Ok(()) => log::info!("chunkmap: migrated {old} to 8x8 region files"),
+            Err(e) => {
+                log::warn!("chunkmap: emptying {old} failed: {e:?}");
+                if !all {
+                    s.migration.retry(old);
+                }
+            }
         }
     }
 }
@@ -883,6 +914,7 @@ fn load_some(host: &dyn ClientHost, s: &mut State) {
         let idx_len = if old { 2 } else { 1 };
         let mut o = 6;
         let mut added = Vec::new();
+        let mut superseded = Vec::new();
         for _ in 0..count {
             if o + idx_len + TILE_BYTES > bytes.len() {
                 break;
@@ -896,7 +928,12 @@ fn load_some(host: &dyn ClientHost, s: &mut State) {
             };
             // A chunk the server sent this session is newer than any file; a new-format file
             // is newer than an old one (loaded first, so the old one only fills gaps).
-            if !s.from_server.contains(&key) && !s.tiles.contains_key(&key) {
+            if s.from_server.contains(&key) {
+                if old {
+                    // Its newer tile is still to be written: the old file waits for that too.
+                    superseded.push(key);
+                }
+            } else if !s.tiles.contains_key(&key) {
                 if let Some(t) = Tile::from_bytes(&bytes[o + idx_len..o + idx_len + TILE_BYTES]) {
                     s.tiles.insert(key, t);
                     added.push(key);
@@ -905,11 +942,18 @@ fn load_some(host: &dyn ClientHost, s: &mut State) {
             o += idx_len + TILE_BYTES;
         }
         if old && count > 0 {
-            // Move its tiles to the new files: every 8 × 8 region it covers is saved again.
-            for k in &added {
-                s.dirty_regions.insert((k.0 >> REGION_SHIFT, k.1 >> REGION_SHIFT));
+            // Move its tiles to the new files: every 8 × 8 region it covers is saved again, and
+            // the old file is emptied only once all of those writes succeeded.
+            let mut targets = Vec::new();
+            if let Some(world) = s.world_key.clone() {
+                let dir = dim_dir(&world, &s.dim, &s.view.layer_key());
+                for k in added.iter().chain(&superseded) {
+                    let r = (k.0 >> REGION_SHIFT, k.1 >> REGION_SHIFT);
+                    s.dirty_regions.insert(r);
+                    targets.push(region_path(&dir, r.0, r.1));
+                }
+                s.migration.add_legacy(path_s, targets);
             }
-            s.retire.push(path_s);
         }
         let cave = cave_shade(&s.view);
         for k in &added {
@@ -1088,6 +1132,7 @@ pub fn tick(host: &mut dyn ClientHost) {
             s.dim = dim;
             s.claimed.clear();
             s.forced.clear();
+            s.foreign.clear();
             s.dim_info = None;
             s.cave_manual = None;
             s.underground = false;
@@ -1333,7 +1378,7 @@ pub fn tick(host: &mut dyn ClientHost) {
     if !s.load_queue.is_empty() {
         load_some(&*host, s);
     } else if s.tick % SAVE_EVERY == 0
-        && (!s.pending_order.is_empty() || !s.dirty_regions.is_empty() || !s.retire.is_empty())
+        && (!s.pending_order.is_empty() || !s.dirty_regions.is_empty() || s.migration.pending() > 0)
     {
         save_regions(&*host, s, false);
     }
@@ -1614,6 +1659,11 @@ pub fn draw_hud(host: &dyn ClientHost, event: &mut GuiRenderPostEvent<'_>) {
     if !s.have_player || s.map_open {
         return;
     }
+    // A screen over the world (inventory, containers, menus) owns the screen space, and
+    // recipe viewers lay their panels out there: stay hidden. Chat keeps the map.
+    if host.observed_screen_id().is_some_and(|id| id.id != "chat") {
+        return;
+    }
     let draw = &mut *event.batch;
     let screen = draw.size();
     if cfg.labels {
@@ -1741,9 +1791,13 @@ pub fn draw_hud(host: &dyn ClientHost, event: &mut GuiRenderPostEvent<'_>) {
 }
 
 fn notice_key(key: &str) -> &'static str {
-    const KEYS: [&str; 5] = [
+    const KEYS: [&str; 9] = [
         "chunkmap.notice.claim_limit",
         "chunkmap.notice.force_limit",
+        "chunkmap.notice.unavailable",
+        "chunkmap.notice.not_owner",
+        "chunkmap.notice.too_fast",
+        "chunkmap.notice.wrong_dimension",
         "chunkmap.notice.cave_off",
         "chunkmap.notice.cave_auto",
         "chunkmap.notice.cave_on",
@@ -2070,7 +2124,13 @@ pub fn draw_map(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>) {
         }
         let p = s.map.screen_at((x * 16) as f64, (z * 16) as f64);
         let forced = s.forced.contains(&(x, z));
-        let col = if forced { 0xE0FF_8C3A } else { 0xE04D_A6FF };
+        let col = match (s.foreign.contains(&(x, z)), forced) {
+            (false, true) => 0xE0FF_8C3A,
+            (false, false) => 0xE04D_A6FF,
+            // Another player's: muted.
+            (true, true) => 0xE0B0_7A50,
+            (true, false) => 0xE0A0_A0A0,
+        };
         if !s.claimed.contains(&(x, z - 1)) {
             draw.fill([p[0], p[1], cs, 1.0], col);
         }
@@ -2210,9 +2270,15 @@ pub fn draw_map(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>) {
             let key = match e.state {
                 net::EXPLORE_RUNNING => "chunkmap.explore.progress",
                 net::EXPLORE_DONE => "chunkmap.explore.done",
+                net::EXPLORE_REFUSED if e.wait > 0 => "chunkmap.explore.cooldown",
+                net::EXPLORE_REFUSED => "chunkmap.explore.busy",
                 _ => "chunkmap.explore.cancelled",
             };
-            let t = fmt(&tr(host, s, key), &[&e.done.to_string(), &e.total.to_string(), &e.structures.to_string()]);
+            let t = if e.state == net::EXPLORE_REFUSED {
+                fmt(&tr(host, s, key), &[&e.wait.to_string()])
+            } else {
+                fmt(&tr(host, s, key), &[&e.done.to_string(), &e.total.to_string(), &e.structures.to_string()])
+            };
             let tw = draw.text_width(&t).max(120.0);
             let r = [view[0] / 2.0 - tw / 2.0 - 6.0, 36.0, tw + 12.0, 22.0];
             panel(draw, r, 0xE018_1818);
@@ -2551,6 +2617,7 @@ pub fn mouse_pressed(host: &dyn ClientHost, event: &mut ScreenMouseButtonPressed
                                 done: 0,
                                 total: (2 * req.radius + 1) * (2 * req.radius + 1),
                                 structures: 0,
+                                wait: 0,
                             });
                             s.explore_tick = s.tick;
                             s.explore_pending.push(req);

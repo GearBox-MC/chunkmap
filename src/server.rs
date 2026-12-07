@@ -1,17 +1,24 @@
-//! The server half (the integrated server in single player): summarises the chunks round each
-//! player with the mod for their map (the surface, or a cave layer the client asks for), keeps the
-//! claimed / force-loaded chunk list in the world folder, holds force-loaded chunks as the world's
-//! forced chunks (they tick in every dimension, and are applied again whenever the world opens),
-//! and runs the map's "explore" task: loading / generating chunks round a point for the map, and
-//! locating structures there.
+//! The server half (the integrated server in single player, or a dedicated server): summarises
+//! the chunks round each player with the mod for their map (the surface, or a cave layer the
+//! client asks for), keeps the claimed / force-loaded chunk list in the world folder with each
+//! claim's owner, holds force-loaded chunks as the world's forced chunks through the typed
+//! `chunk.set_forced` call (never a command), releasing only the ones it forced itself, and runs
+//! the map's "explore" task: loading / generating chunks round a point for the map, and locating
+//! structures there.
+//!
+//! Every request is checked here, not trusted from the client: the dimension is the one the
+//! player is in, a player changes only their own claims (operators any), quotas are per player,
+//! claim requests are rate-limited, and an explore is capped in size with a per-player cooldown.
+//! The rules themselves are in [`crate::policy`].
 
 use crate::colors::{self, FxMap, FxSet};
 use crate::net::{
     self, ClaimRequest, ClaimSync, DeathPoint, ExploreRequest, ExploreStatus, StructureList, TeleportAllowed, TeleportRequest, TileBatch, TileData,
     ViewMode,
 };
+use crate::policy::{self, Actor, ChunkKey, Claims, ExploreGate, ExploreRefusal, Limits, RateLimit};
 use mod_api::*;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::Mutex;
 
 const CLAIMS_FILE: &str = "claims.txt";
@@ -37,6 +44,9 @@ const EXPLORE_SLICE_CAVE: usize = 3;
 /// more apart, so a 16-chunk grid reaches every cell, and one search builds at most one start
 /// (a wider search builds up to 9, which can run past the hook's 100 ms budget).
 const STRUCTURE_GRID: i32 = 16;
+
+/// Claim requests one player may have waiting for the next tick; more are dropped.
+const MAX_QUEUED_REQUESTS: usize = 16;
 
 #[derive(Default)]
 struct PlayerMap {
@@ -74,10 +84,14 @@ struct Explore {
 #[derive(Default)]
 struct State {
     loaded: bool,
-    /// dim → chunk → force-loaded.
-    claims: BTreeMap<String, BTreeMap<(i32, i32), bool>>,
-    /// The forced chunks this mod has applied to the world this session.
-    applied: BTreeSet<(String, i32, i32)>,
+    /// The claims, their owners and the mod's tickets.
+    claims: Claims,
+    /// The single-player host was given the claims saved without an owner.
+    host_checked: bool,
+    /// Tickets the mod could not add or release yet (their level isn't open): tried again later.
+    forced_pending: bool,
+    rate: RateLimit,
+    explore_gate: ExploreGate,
     players: FxMap<u128, PlayerMap>,
     hellos: Vec<u128>,
     requests: Vec<(u128, ClaimRequest)>,
@@ -107,7 +121,11 @@ pub fn on_hello(uuid: u128) {
 }
 
 pub fn on_claim_request(uuid: u128, req: ClaimRequest) {
-    with(|s| s.requests.push((uuid, req)));
+    with(|s| {
+        if s.requests.iter().filter(|(u, _)| *u == uuid).count() < MAX_QUEUED_REQUESTS {
+            s.requests.push((uuid, req));
+        }
+    });
 }
 
 pub fn on_view(uuid: u128, view: ViewMode) {
@@ -115,7 +133,11 @@ pub fn on_view(uuid: u128, view: ViewMode) {
 }
 
 pub fn on_explore(uuid: u128, req: ExploreRequest) {
-    with(|s| s.explore_requests.push((uuid, req)));
+    // Only a player's latest request waits.
+    with(|s| {
+        s.explore_requests.retain(|(u, _)| *u != uuid);
+        s.explore_requests.push((uuid, req));
+    });
 }
 
 pub fn on_teleport(uuid: u128, req: TeleportRequest) {
@@ -127,6 +149,20 @@ const TP_PERMISSION: u8 = 2;
 
 fn may_teleport(host: &dyn ServerHost, player: PlayerRef) -> bool {
     player.permission_level(host).is_some_and(|l| l >= TP_PERMISSION)
+}
+
+/// Operators (permission level 2 or more; the single-player host with cheats on has 4) may change
+/// anyone's claims and skip the explore cooldown.
+const OP_PERMISSION: u8 = 2;
+
+fn actor(host: &dyn ServerHost, uuid: u128) -> Actor {
+    let op = host.player(uuid).and_then(|p| p.permission_level(host)).is_some_and(|l| l >= OP_PERMISSION);
+    Actor { uuid, op }
+}
+
+/// A level the server has open, found by its dimension id in the server's own list of levels.
+fn open_level(host: &dyn ServerHost, dim: &str) -> Option<LevelRef> {
+    host.levels().list_levels().into_iter().find(|l| l.dimension().id(host).as_deref() == Some(dim))
 }
 
 pub fn on_block_changed(dim: &str, pos: [i32; 3]) {
@@ -152,8 +188,11 @@ pub fn on_logged_out(host: &mut dyn ServerHost, uuid: u128) {
     with(|s| {
         s.players.remove(&uuid);
         s.explores.remove(&uuid); // its chunk areas end with the player
+        let tick = s.tick;
+        s.explore_gate.ended(uuid, tick);
+        s.rate.forget(uuid);
     });
-    // The forced chunks stay forced (saved with the world); they are applied again on the next start.
+    // The mod's tickets stay (the game saves them); claims are saved.
     save_claims(host);
 }
 
@@ -166,20 +205,13 @@ pub fn on_stopping(host: &mut dyn ServerHost) {
 
 fn load_claims(host: &dyn ServerHost, s: &mut State) {
     s.loaded = true;
-    s.claims.clear();
+    s.claims = Claims::default();
     let Ok(path) = ConfigPath::new(CLAIMS_FILE) else { return };
     let Ok(bytes) = host.world_data_files().read(&path) else { return };
-    let text = String::from_utf8_lossy(&bytes);
-    for line in text.lines() {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() < 4 || parts[0].starts_with('#') {
-            continue;
-        }
-        let (Ok(x), Ok(z)) = (parts[1].parse::<i32>(), parts[2].parse::<i32>()) else { continue };
-        s.claims.entry(parts[0].to_owned()).or_default().insert((x, z), parts[3] == "1");
-    }
-    let n: usize = s.claims.values().map(|m| m.len()).sum();
-    log::info!("chunkmap: loaded {n} claimed chunks from the world folder");
+    s.claims = Claims::parse(&String::from_utf8_lossy(&bytes));
+    let n: usize = s.claims.map.values().map(|m| m.len()).sum();
+    let ownerless: usize = s.claims.map.values().flat_map(|m| m.values()).filter(|c| c.owner.is_none()).count();
+    log::info!("chunkmap: loaded {n} claimed chunks from the world folder ({ownerless} without an owner)");
 }
 
 fn save_claims(host: &mut dyn ServerHost) {
@@ -189,13 +221,7 @@ fn save_claims(host: &mut dyn ServerHost) {
         if !s.loaded {
             return;
         }
-        let mut text = String::from("# chunkmap claims: dimension chunk_x chunk_z force_loaded\n");
-        for (dim, chunks) in &s.claims {
-            for ((x, z), forced) in chunks {
-                text.push_str(&format!("{dim} {x} {z} {}\n", u8::from(*forced)));
-            }
-        }
-        text
+        s.claims.to_text()
     };
     if let Ok(path) = ConfigPath::new(CLAIMS_FILE) {
         if let Err(e) = host.world_data_files().write(&path, text.as_bytes()) {
@@ -206,156 +232,150 @@ fn save_claims(host: &mut dyn ServerHost) {
 
 // ---- force-loading ----
 //
-// Force-loaded chunks are held as the world's own forced chunks (`/forceload`, run as
-// `execute in <dimension> run forceload add`): such a chunk keeps its level open and ticking
-// whichever dimension the player is in, and the game saves the set with each level. The game
-// opens only the player's level when the world loads, so the claims file is applied again at
-// every start: that opens each level holding forced chunks and they tick again at once.
-// (Per-player chunk areas end at logout and a wasm mod can't register a ticket controller.)
+// Force-loaded chunks are held as the world's forced chunks with the typed call
+// `chunk.set_forced` (`ServerLevel.setChunkForced`, what `/forceload` does) on a level the server
+// resolves itself from its own list of open levels: no command and no client text. Such a chunk
+// keeps its level open and ticking whichever dimension the player is in, and the game saves the
+// set with each level.
+//
+// The set is shared with `/forceload`, so the mod remembers which chunks it forced itself
+// (`ticket` lines of the claims file) and only ever releases those: a chunk an admin forced first
+// is never taken over, and stays forced when its claim goes.
+//
+// (The SDK's own ticket controllers, `chunk.set_mod_forced`, would keep the two apart, but in
+// this build a wasm mod can't register one: the guest refuses the controller the host returns.)
 
-/// Brings the world's forced chunks in line with the force-loaded claims: forces the ones not
-/// applied this session yet and releases the ones no longer force-loaded.
-fn apply_forced(host: &mut dyn ServerHost) {
-    let (add, remove) = with(|s| {
-        let mut desired: BTreeSet<(String, i32, i32)> = BTreeSet::new();
-        for (dim, chunks) in &s.claims {
-            for (&(x, z), &f) in chunks {
-                if f {
-                    desired.insert((dim.clone(), x, z));
-                }
-            }
+/// At world start: forget mod tickets an admin removed meanwhile (`/forceload remove`), in the
+/// levels open now, so the claims force them again.
+fn reconcile_forced(host: &mut dyn ServerHost) {
+    let tickets: Vec<ChunkKey> = with(|s| s.claims.tickets.iter().cloned().collect());
+    let mut gone = Vec::new();
+    for key in tickets {
+        let Some(level) = open_level(&*host, &key.0) else { continue };
+        let Some(chunk) = level.chunk_ref(&*host, [key.1, key.2]) else { continue };
+        if chunk.forced(&*host) == Some(false) {
+            gone.push(key);
         }
-        let add: Vec<_> = desired.difference(&s.applied).cloned().collect();
-        let remove: Vec<_> = s.applied.difference(&desired).cloned().collect();
-        (add, remove)
-    });
-    if add.is_empty() && remove.is_empty() {
+    }
+    if !gone.is_empty() {
+        log::info!("chunkmap: {} of the mod's forced chunks were released meanwhile", gone.len());
+        with(|s| gone.iter().for_each(|k| s.claims.released(k)));
+    }
+}
+
+/// Brings the world's forced chunks in line with the force-loaded claims: forces the missing ones
+/// (unless something else holds them already) and releases the mod's own ones no longer wanted,
+/// in the levels the server has open (others wait).
+fn apply_forced(host: &mut dyn ServerHost) {
+    let (add, release) = with(|s| s.claims.plan_forced());
+    if add.is_empty() && release.is_empty() {
+        with(|s| s.forced_pending = false);
         return;
     }
-    let mut dims: BTreeSet<String> = BTreeSet::new();
-    for (dim, x, z) in &add {
-        let line = format!("execute in {dim} run forceload add {} {}", x * 16, z * 16);
-        let ok = host.commands().run_command(&line);
-        // `forceload add` of a chunk forced already (the save kept it) fails: forced all the same.
-        log::debug!("chunkmap: {line} -> {ok}");
-        with(|s| s.applied.insert((dim.clone(), *x, *z)));
-        dims.insert(dim.clone());
+    let mut pending = false;
+    let mut changed: BTreeSet<String> = BTreeSet::new();
+    for (key, force) in add.iter().map(|k| (k, true)).chain(release.iter().map(|k| (k, false))) {
+        let (dim, x, z) = key;
+        let Some(level) = open_level(&*host, dim) else {
+            pending = true;
+            continue;
+        };
+        let Some(chunk) = level.chunk_ref(&*host, [*x, *z]) else {
+            log::warn!("chunkmap: chunk {x} {z} of {dim} is outside the world");
+            if !force {
+                with(|s| s.claims.released(key));
+            }
+            continue;
+        };
+        let was = chunk.forced(&*host);
+        if force {
+            if was == Some(true) {
+                // Forced by someone else (`/forceload`): it is loaded, and not the mod's to hold.
+                // Looked at again later, in case they release it.
+                pending = true;
+                continue;
+            }
+            let ok = chunk.set_forced(host, true);
+            log::info!("chunkmap: force-load chunk {x} {z} of {dim}: {ok}");
+            if ok {
+                with(|s| s.claims.added(key.clone()));
+            } else {
+                pending = true;
+            }
+        } else {
+            let ok = was == Some(false) || chunk.set_forced(host, false);
+            log::info!("chunkmap: release chunk {x} {z} of {dim}: {ok}");
+            if ok {
+                with(|s| s.claims.released(key));
+            } else {
+                pending = true;
+            }
+        }
+        changed.insert(dim.clone());
     }
-    for (dim, x, z) in &remove {
-        let line = format!("execute in {dim} run forceload remove {} {}", x * 16, z * 16);
-        let ok = host.commands().run_command(&line);
-        log::debug!("chunkmap: {line} -> {ok}");
-        with(|s| s.applied.remove(&(dim.clone(), *x, *z)));
-        dims.insert(dim.clone());
+    with(|s| s.forced_pending = pending);
+    let any = !changed.is_empty();
+    for dim in changed {
+        let n = open_level(&*host, &dim).and_then(|l| l.forced_chunks(&*host)).map(|v| v.len());
+        log::info!("chunkmap: {dim} holds {} forced chunks", n.map_or("?".to_owned(), |n| n.to_string()));
     }
-    for dim in dims {
-        let forced = host.level(&dim).and_then(|l| l.forced_chunks(&*host));
-        log::info!(
-            "chunkmap: force-loading applied in {dim}: the level holds {} forced chunks",
-            forced.map_or("?".to_owned(), |f| f.len().to_string())
-        );
+    if any {
+        save_claims(host);
     }
 }
 
 // ---- claims ----
 
-fn apply_request(s: &mut State, req: &ClaimRequest) -> u8 {
+fn claim_sync(s: &State, viewer: u128, dim: &str, refused: u8) -> ClaimSync {
     let cfg = crate::config::get();
-    let mut refused = 0u8;
-    let total_claimed: usize = s.claims.values().map(|m| m.len()).sum();
-    let total_forced: usize = s.claims.values().map(|m| m.values().filter(|f| **f).count()).sum();
-    let (mut claimed, mut forced) = (total_claimed, total_forced);
-    let dim = s.claims.entry(req.dim.clone()).or_default();
-    for pair in req.chunks.chunks_exact(2) {
-        let key = (pair[0], pair[1]);
-        match req.action {
-            net::ACT_CLAIM => {
-                if !dim.contains_key(&key) {
-                    if claimed >= cfg.max_claims {
-                        refused = 1;
-                        continue;
-                    }
-                    dim.insert(key, false);
-                    claimed += 1;
-                }
-            }
-            net::ACT_UNCLAIM => {
-                if let Some(f) = dim.remove(&key) {
-                    claimed -= 1;
-                    if f {
-                        forced -= 1;
-                    }
-                }
-            }
-            net::ACT_FORCE => {
-                // Force-loading a chunk claims it first, as only claimed chunks can be loaded.
-                match dim.get(&key).copied() {
-                    Some(true) => {}
-                    Some(false) => {
-                        if forced >= cfg.max_force {
-                            refused = 2;
-                            continue;
-                        }
-                        dim.insert(key, true);
-                        forced += 1;
-                    }
-                    None => {
-                        if claimed >= cfg.max_claims {
-                            refused = 1;
-                            continue;
-                        }
-                        if forced >= cfg.max_force {
-                            refused = 2;
-                            continue;
-                        }
-                        dim.insert(key, true);
-                        claimed += 1;
-                        forced += 1;
-                    }
-                }
-            }
-            net::ACT_UNFORCE => {
-                if let Some(f) = dim.get_mut(&key) {
-                    if *f {
-                        *f = false;
-                        forced -= 1;
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    if s.claims.get(&req.dim).is_some_and(|m| m.is_empty()) {
-        s.claims.remove(&req.dim);
-    }
-    refused
-}
-
-fn claim_sync(s: &State, dim: &str, refused: u8) -> ClaimSync {
-    let cfg = crate::config::get();
+    let (own_claimed, own_forced) = s.claims.counts(viewer);
     let mut sync = ClaimSync {
         dim: dim.to_owned(),
-        total_claimed: s.claims.values().map(|m| m.len()).sum::<usize>() as i32,
-        total_forced: s.claims.values().map(|m| m.values().filter(|f| **f).count()).sum::<usize>() as i32,
+        total_claimed: own_claimed as i32,
+        total_forced: own_forced as i32,
         max_claims: cfg.max_claims as i32,
         max_force: cfg.max_force as i32,
         refused,
         ..Default::default()
     };
-    if let Some(m) = s.claims.get(dim) {
-        for (&(x, z), &f) in m {
+    if let Some(m) = s.claims.map.get(dim) {
+        for (&(x, z), c) in m {
             // A list holds at most 4096 numbers: 2048 chunks of each kind for one dimension.
             if sync.claimed.len() < 4096 {
                 sync.claimed.extend([x, z]);
             }
-            if f && sync.forced.len() < 4096 {
+            if c.forced && sync.forced.len() < 4096 {
                 sync.forced.extend([x, z]);
+            }
+            if c.owner != Some(viewer) && sync.foreign.len() < 4096 {
+                sync.foreign.extend([x, z]);
             }
         }
     }
     sync
 }
 
+/// In single player, the claims saved without an owner (by 0.1.0) go to the world's host: the
+/// first player on an integrated server (the owner joins it before anyone else can).
+fn adopt_for_host(host: &mut dyn ServerHost) {
+    if with(|s| s.host_checked) {
+        return;
+    }
+    if !matches!(host.dist(), Dist::Client) {
+        // A dedicated server has no host: ownerless claims stay so, for operators to manage.
+        with(|s| s.host_checked = true);
+        return;
+    }
+    let Some(owner) = host.players().server_players().first().map(|p| p.uuid()) else { return };
+    let n = with(|s| {
+        s.host_checked = true;
+        s.claims.adopt_ownerless(owner)
+    });
+    if n > 0 {
+        log::info!("chunkmap: {n} claims without an owner given to the single-player host ({owner:032x})");
+        save_claims(host);
+    }
+}
 
 // ---- the tick ----
 
@@ -370,7 +390,10 @@ pub fn tick(host: &mut dyn ServerHost) {
             let s = g.get_or_insert_with(State::default);
             load_claims(&*host, s);
         }
-        // The world opened: force the force-loaded chunks of every dimension again.
+        // The world opened: check the mod's forced chunks, and force what is missing.
+        let levels: Vec<String> = host.levels().list_levels().into_iter().filter_map(|l| l.dimension().id(&*host)).collect();
+        log::info!("chunkmap: open levels at start: {levels:?}");
+        reconcile_forced(host);
         apply_forced(host);
     }
 
@@ -385,6 +408,7 @@ pub fn tick(host: &mut dyn ServerHost) {
             p.tp_sent = None;
         });
         log::info!("chunkmap: map client joined ({uuid:032x})");
+        adopt_for_host(host);
     }
 
     // Layer changes.
@@ -400,22 +424,50 @@ pub fn tick(host: &mut dyn ServerHost) {
         });
     }
 
-    // Claim requests.
+    // Claim requests: the dimension is the one the server has the player in, the player and
+    // their permission are the server's, and the rules are policy's.
     let requests: Vec<(u128, ClaimRequest)> = with(|s| std::mem::take(&mut s.requests));
     let claims_changed = !requests.is_empty();
+    let cfg = crate::config::get();
+    let limits = Limits { max_claims: cfg.max_claims, max_force: cfg.max_force };
     for (uuid, req) in requests {
-        with(|s| {
-            let refused = apply_request(s, &req);
+        let Some(player) = host.player(uuid) else { continue };
+        let Some(dim) = player.level(&*host).and_then(|l| l.dimension().id(&*host)) else { continue };
+        let who = actor(&*host, uuid);
+        let refused = with(|s| {
+            let tick = s.tick;
+            let refused = if req.dim != dim {
+                // A map of another dimension: nothing there may be changed from here.
+                policy::REFUSED_DIMENSION
+            } else if !s.rate.allow(uuid, tick) {
+                policy::REFUSED_RATE
+            } else {
+                s.claims.apply(who, req.action, &dim, &req.chunks, limits)
+            };
             for p in s.players.values_mut() {
                 p.sync_claims = true;
             }
             if let Some(p) = s.players.get_mut(&uuid) {
-                p.refused = refused;
+                if p.refused == 0 {
+                    p.refused = refused;
+                }
             }
+            refused
         });
+        if refused != policy::OK {
+            let level = host.player(uuid).and_then(|p| p.permission_level(&*host));
+            log::info!(
+                "chunkmap: claim request {} in {dim} refused ({refused}) ({uuid:032x}, permission {level:?}, op {})",
+                req.action,
+                who.op
+            );
+        }
     }
     if claims_changed {
         save_claims(host);
+        apply_forced(host);
+    } else if with(|s| s.forced_pending) && with(|s| s.tick) % 100 == 0 {
+        // Tickets of a level that wasn't open: try again now and then.
         apply_forced(host);
     }
 
@@ -494,7 +546,7 @@ pub fn level_tick(host: &mut dyn ServerHost, level: LevelRef) {
             if p.sync_claims {
                 p.sync_claims = false;
                 let refused = std::mem::take(&mut p.refused);
-                (Some(claim_sync(s, &dim, refused)), view)
+                (Some(claim_sync(s, uuid, &dim, refused)), view)
             } else {
                 (None, view)
             }
@@ -853,7 +905,8 @@ fn start_explore(host: &mut dyn ServerHost, uuid: u128, req: &ExploreRequest) {
     let Some(player) = host.player(uuid) else { return };
     let Some(dim) = player.dimension(&*host).map(|d| d.to_string()) else { return };
     let cfg = crate::config::get();
-    let r = req.radius.clamp(1, cfg.explore_max_radius);
+    // At most 33 × 33 chunks, whatever the client or the config asks for.
+    let r = policy::explore_radius(req.radius, cfg.explore_max_radius);
     let bounds = (req.cx - r, req.cz - r, req.cx + r, req.cz + r);
     // Area centres on a grid over the square, nearest the centre first.
     let step = EXPLORE_AREA_R * 2 + 1;
@@ -924,7 +977,11 @@ fn start_explore(host: &mut dyn ServerHost, uuid: u128, req: &ExploreRequest) {
 }
 
 fn stop_explore(host: &mut dyn ServerHost, uuid: u128, state: u8) {
-    let job = with(|s| s.explores.remove(&uuid));
+    let job = with(|s| {
+        let tick = s.tick;
+        s.explore_gate.ended(uuid, tick);
+        s.explores.remove(&uuid)
+    });
     if let Some(player) = host.player(uuid) {
         let _ = player.set_chunk_areas(host, &[]);
     }
@@ -933,7 +990,7 @@ fn stop_explore(host: &mut dyn ServerHost, uuid: u128, state: u8) {
         send_explore_status(
             host,
             uuid,
-            ExploreStatus { dim: job.dim, state, done: job.done, total: job.total, structures: job.found.len() as i32 },
+            ExploreStatus { dim: job.dim, state, done: job.done, total: job.total, structures: job.found.len() as i32, wait: 0 },
         );
     }
 }
@@ -951,11 +1008,36 @@ fn explore_tick(host: &mut dyn ServerHost, here_level: &str) {
             later.push((uuid, req));
             continue;
         }
-        if with(|s| s.explores.contains_key(&uuid)) {
-            stop_explore(host, uuid, net::EXPLORE_CANCELLED);
+        if req.action != net::EXPLORE_START {
+            if with(|s| s.explores.contains_key(&uuid)) {
+                stop_explore(host, uuid, net::EXPLORE_CANCELLED);
+            }
+            continue;
         }
-        if req.action == net::EXPLORE_START {
-            start_explore(host, uuid, &req);
+        // One request in flight per player, and a cooldown after it (operators skip that).
+        let who = actor(&*host, uuid);
+        let cooldown = crate::config::get().explore_cooldown_secs as u64 * 20;
+        let check = with(|s| s.explore_gate.check(who, s.tick, cooldown));
+        match check {
+            Ok(()) => {
+                start_explore(host, uuid, &req);
+                if with(|s| s.explores.contains_key(&uuid)) {
+                    with(|s| s.explore_gate.started(uuid));
+                }
+            }
+            Err(why) => {
+                let wait = match why {
+                    ExploreRefusal::Busy => 0,
+                    ExploreRefusal::Cooldown(ticks) => ticks.div_ceil(20) as i32,
+                };
+                log::info!("chunkmap: explore refused: {why:?} ({uuid:032x})");
+                let dim = here_level.to_owned();
+                send_explore_status(
+                    host,
+                    uuid,
+                    ExploreStatus { dim, state: net::EXPLORE_REFUSED, done: 0, total: 0, structures: 0, wait },
+                );
+            }
         }
     }
     if !later.is_empty() {
@@ -966,7 +1048,11 @@ fn explore_tick(host: &mut dyn ServerHost, here_level: &str) {
         with(|s| s.explores.iter().filter(|(_, j)| j.dim == here_level).map(|(u, _)| *u).collect());
     for uuid in uuids {
         let Some(player) = host.player(uuid) else {
-            with(|s| s.explores.remove(&uuid));
+            with(|s| {
+                let tick = s.tick;
+                s.explore_gate.ended(uuid, tick);
+                s.explores.remove(&uuid)
+            });
             continue;
         };
         let here = player.dimension(&*host).map(|d| d.to_string()).unwrap_or_default();
@@ -1080,6 +1166,7 @@ fn explore_tick(host: &mut dyn ServerHost, here_level: &str) {
                     done: j.done,
                     total: j.total,
                     structures: j.found.len() as i32,
+                    wait: 0,
                 })
             } else {
                 None

@@ -12,7 +12,7 @@
   "chunkmap.map.center": "Center on me",
   "chunkmap.map.add_waypoint": "New waypoint",
   "chunkmap.map.no_waypoints": "No waypoints here yet",
-  "chunkmap.map.claims": "Claimed %s/%s   Force-loaded %s/%s",
+  "chunkmap.map.claims": "Your claims %s/%s   Force-loaded %s/%s",
   "chunkmap.map.hint": "Drag: pan  Scroll: zoom  Right click: waypoint  C: claim  G: grid  W: list  V: cave  PgUp/PgDn/Home: cave Y",
   "chunkmap.map.hint_claim": "Left drag: claim   Right drag: unclaim   Shift+left: force-load   Shift+right: stop loading   C: done",
   "chunkmap.dialog.title": "New waypoint",
@@ -68,5 +68,11 @@
   "chunkmap.structure.minecraft.ruined_portal": "Ruined Portal",
   "chunkmap.structure.minecraft.buried_treasure": "Buried Treasure",
   "chunkmap.structure.minecraft.mineshaft": "Mineshaft",
-  "chunkmap.dialog.teleport": "Teleport here"
+  "chunkmap.dialog.teleport": "Teleport here",
+  "chunkmap.notice.unavailable": "Force-loading is unavailable here",
+  "chunkmap.notice.not_owner": "Some chunks belong to another player: only an operator can change them",
+  "chunkmap.notice.too_fast": "Too many claim requests: slow down",
+  "chunkmap.notice.wrong_dimension": "Claims can only be changed in the dimension you are in",
+  "chunkmap.explore.busy": "An exploration is still running",
+  "chunkmap.explore.cooldown": "Explore is cooling down: %s s left"
 }

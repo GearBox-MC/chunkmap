@@ -49,7 +49,10 @@ waypoint_max_distance = 5000
 # Add a waypoint where you die (the previous death waypoint is replaced).
 death_waypoint = true
 
-# ---- Chunk claiming (server side; single player) ----
+# ---- Chunk claiming (server side) ----
+# Quotas per player: how many chunks each player may claim, and force-load, in all dimensions.
+# A player changes only their own claims; operators (permission level 2+, or the single-player
+# host with cheats on) may also unclaim / stop loading anyone's.
 max_claimed_chunks = 500
 max_force_loaded_chunks = 25
 # Chunk scan radius for map data, in chunks (0: the server's view distance).
@@ -58,8 +61,11 @@ scan_radius = 0
 # ---- Exploring unvisited land (the fullscreen map's Explore button) ----
 # The server loads (and, where they never were, generates) the chunks round the map's centre and
 # draws them. Generated chunks are saved in the world for good, as if you had walked there.
-# The largest radius, in chunks, one Explore covers (4 to 64).
-explore_max_radius = 32
+# The largest radius, in chunks, one Explore covers (1 to 16; 16 is 33 x 33 = 1089 chunks).
+explore_max_radius = 16
+# Seconds a player waits after an Explore ends before starting the next (0 to 3600).
+# Operators don't wait. One Explore runs at a time per player.
+explore_cooldown_seconds = 30
 # Structures to look for and mark on the map while exploring (ids or #tags, comma separated;
 # modded ones work too). Found with the game's locate search, which generates nothing.
 # Strongholds are left out: their first search places every stronghold of the world at once,
@@ -97,6 +103,7 @@ pub struct Config {
     pub cave_offset: i32,
     pub cave_depth: i32,
     pub explore_max_radius: i32,
+    pub explore_cooldown_secs: u32,
     pub explore_structures: Vec<String>,
     pub show_structures: bool,
 }
@@ -127,7 +134,8 @@ impl Default for Config {
             cave_mode: 1,
             cave_offset: 3,
             cave_depth: 32,
-            explore_max_radius: 32,
+            explore_max_radius: 16,
+            explore_cooldown_secs: 30,
             explore_structures: DEFAULT_STRUCTURES.split(',').map(|s| s.trim().to_owned()).collect(),
             show_structures: true,
         }
@@ -222,7 +230,12 @@ pub fn apply(text: &str) {
             }
             "explore_max_radius" => {
                 if let Ok(v) = value.parse::<i32>() {
-                    c.explore_max_radius = v.clamp(4, 64);
+                    c.explore_max_radius = v.clamp(1, crate::policy::EXPLORE_RADIUS_CAP);
+                }
+            }
+            "explore_cooldown_seconds" => {
+                if let Ok(v) = value.parse::<u32>() {
+                    c.explore_cooldown_secs = v.min(3600);
                 }
             }
             "explore_structures" => {
