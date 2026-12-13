@@ -33,6 +33,11 @@ Find **Chunk Map** on the Mods page of the Horizon launcher (Horizon's registry)
 repository's [releases](../../releases), put it in your instance's `horizon-mods/` folder and add
 `mod.chunkmap:true` to `horizon-mods.txt`. Each release names the Horizon Nightly build it was made for.
 
+## Changes in 0.2.1
+
+- Rebuilt for Horizon Nightly 2026-12-06 (11cd443): 0.2.0 no longer loads there (`Backend::level_datapack_read`
+  changed). No change in behaviour.
+
 ## Changes in 0.2.0
 
 - Force-loading is done on the server with the typed `chunk.set_forced` call on a level the server resolves from its own
@@ -54,7 +59,7 @@ are forced again (and tick) once that level is open, for example when someone go
 ## Build
 
 ```sh
-cargo install --locked --git https://gitlab.com/horizon-rust/horizon --rev <build> cargo-horizon-mod
+cargo install --locked --git https://github.com/horizon-rust/horizon --rev <build> cargo-horizon-mod
 HORIZON_SDK_BASE=https://dl.playhorizon.dev cargo horizon-mod build --wasm      # → target/horizon-mod/chunkmap.hmod
 cargo test --lib                    # the claim, quota, cooldown and map-file migration rules
 ```

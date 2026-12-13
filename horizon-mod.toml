@@ -1,6 +1,6 @@
 id = "chunkmap"
 name = "Chunk Map"
-version = "0.2.0"
+version = "0.2.1"
 description = "Minimap, full-screen world map, waypoints and chunk claiming / force-loading with per-player quotas. Inspired by FTB Chunks; an independent reimplementation."
 authors = ["HerculeWu"]
 # A wasm mod: Rust in src/, built to mod.wasm by `cargo horizon-mod build --wasm`.
@@ -10,5 +10,5 @@ side = "both"
 capabilities = ["registries"]
 
 [wasm]
-sha512 = "e560d316e8560dafb471804a7ff6a1f2df8e2c4bd4cc69cff0ecc77d2e03f11a1f3882948fa48b3179fba120f01113fd84603df9cada363729302dab3edee4f1"
+sha512 = "0a2773fc8b348c3f2eb6f6b9cf5adec6dfe4d1b626270377a3c41a1615fef37c81b588de6a8e9eacc016a34b95841719c075a005d9f73d296b77ae797f0cdbd1"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"
