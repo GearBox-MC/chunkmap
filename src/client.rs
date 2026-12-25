@@ -8,7 +8,7 @@ use crate::net::{
     self, ClaimRequest, ClaimSync, DeathPoint, ExploreRequest, ExploreStatus, Hello, StructureList, TeleportAllowed, TeleportRequest, TileBatch,
     TileData, ViewMode,
 };
-use crate::MOD_ID;
+use crate::{container, journal, MOD_ID};
 use mod_api::*;
 use std::sync::Mutex;
 
@@ -45,19 +45,32 @@ const WAYPOINT_COLORS: [u32; 12] = [
 ];
 /// The first format: 32 × 32 chunks a file (`r.X.Z.bin`), ~1.5 MB; still read, and migrated.
 const REGION_MAGIC: &[u8; 4] = b"CMR1";
-/// The current format: 8 × 8 chunks a file (`t.X.Z.bin`), ~100 KB, so one save stays short.
-const TILE_MAGIC: &[u8; 4] = b"CMR2";
+/// A map region of 8 × 8 chunks, unpacked. Regions are stored 16 to a file (see `container`).
+pub(crate) const TILE_MAGIC: &[u8; 4] = b"CMR2";
 /// The same, packed: each tile's six byte planes, run-length coded (PackBits) as one stream.
-const PACKED_MAGIC: &[u8; 4] = b"CMR3";
+pub(crate) const PACKED_MAGIC: &[u8; 4] = b"CMR3";
 const REGION_SHIFT: i32 = 3;
 const REGION_SIDE: i32 = 1 << REGION_SHIFT;
 /// Time a tick may spend reading or writing map files (ms).
 const FILE_BUDGET_MS: u64 = 3;
-/// While playing, one region file is written at most this often (ticks): each write costs the
-/// game's fsync (~10 ms) on the render thread whatever its size. Everything left is written on
-/// leaving the dimension, the layer or the world.
-const SAVE_EVERY: u64 = 40;
-const TILE_BYTES: usize = 256 * 6;
+/// While playing, one changed region is packed (in memory) every so many ticks.
+const PACK_EVERY: u64 = 5;
+/// While playing, the packed regions go into one journal segment every so many ticks: each write
+/// costs the game's fsync (~18 ms) on the render thread whatever its size.
+const JOURNAL_EVERY: u64 = 1200;
+/// After a failed write, the time (ticks) before map files are written again.
+const RETRY_AFTER: u64 = 1200;
+/// In a screen that doesn't pause the game, one map file is written every so many ticks
+/// (one a tick while paused).
+const SCREEN_SAVE_EVERY: u64 = 10;
+/// Leaving the world, no further map file is written after this time (ms); the rest stays in the
+/// journal. The game stops a mod whose hook takes 100 ms of CPU time.
+const LEAVE_BUDGET_MS: u64 = 40;
+/// The game allows a mod 4096 files and folders. From this many on, the region files of older
+/// versions are moved into containers during play too, one container every `ROOM_EVERY` ticks.
+const NEARLY_FULL: usize = 3900;
+const ROOM_EVERY: u64 = 40;
+pub(crate) const TILE_BYTES: usize = 256 * 6;
 /// Time a tick may spend working out block colours and colouring received tiles (ms).
 const COLOR_BUDGET_MS: u64 = 4;
 
@@ -222,6 +235,27 @@ struct MiniKey {
     layer: u64,
 }
 
+/// The kinds of map file, in the order they are read: the first to have a tile wins.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Format {
+    /// `p.X.Z.bin`: 4 × 4 regions (32 × 32 chunks).
+    Container,
+    /// `t.X.Z.bin`: a region (8 × 8 chunks), in a file of its own or already in memory.
+    Region,
+    /// `r.X.Z.bin`: the first format (32 × 32 chunks).
+    Old,
+}
+
+/// How writing a container file went.
+#[derive(PartialEq)]
+enum Wrote {
+    Yes,
+    /// Nothing was waiting.
+    Nothing,
+    /// Everything still waits.
+    Failed,
+}
+
 #[derive(Default)]
 struct State {
     world_key: Option<String>,
@@ -257,8 +291,10 @@ struct State {
     tick: u64,
     lang: FxMap<&'static str, String>,
     received: u64,
-    /// (region x, region z, path, old 32 × 32 format).
-    load_queue: Vec<(i32, i32, String, bool)>,
+    /// (file x, file z, path, format).
+    load_queue: Vec<(i32, i32, String, Format)>,
+    /// Regions of the containers read, by path, until `load_some` gets to them.
+    loaded: FxMap<String, Vec<u8>>,
     /// Chunks the server sent this session: newer than any file.
     from_server: FxSet<(i32, i32)>,
     /// Old-format files whose tiles were moved to the new files: emptied only once every new
@@ -268,6 +304,18 @@ struct State {
     /// dimension or layer left behind is written over the next seconds, not all at once.
     pending_files: FxMap<String, Vec<u8>>,
     pending_order: std::collections::VecDeque<String>,
+    /// Those of `pending_files` whose newest bytes are in no journal segment yet.
+    unjournaled: FxSet<String>,
+    /// The journal segments on disk, and the tick the last one was written.
+    segments: Vec<u32>,
+    journal_tick: u64,
+    /// Region files of their own still on disk, in any world, to move into containers, and how
+    /// many files and folders there were in all; looked for once a session.
+    scanned: bool,
+    loose: Vec<String>,
+    entries: usize,
+    /// No map file is written before this tick (the last write failed).
+    blocked_until: u64,
     /// The slowest client tick lately (ms), for the log.
     slowest: u64,
     /// The map layer shown (the surface or a cave layer) and the last one the server was told.
@@ -627,7 +675,7 @@ fn dim_dir(world: &str, dim: &str, layer: &str) -> String {
 }
 
 fn region_path(dir: &str, rx: i32, rz: i32) -> String {
-    format!("{dir}/t.{rx}.{rz}.bin")
+    format!("{dir}/{}", container::region_name(rx, rz))
 }
 
 /// One changed region of the layer shown, packed (CMR3).
@@ -649,79 +697,346 @@ fn pack_dirty(s: &State, rx: i32, rz: i32) -> Vec<u8> {
     pack_region(&bytes)
 }
 
-/// Packs every changed region of the layer shown into the write queue (no file is written):
-/// before leaving a dimension or layer.
-fn queue_dirty(s: &mut State) {
+/// Packs one changed region of the layer shown into the write queue (no file is written).
+fn queue_region(s: &mut State, dir: &str, (rx, rz): (i32, i32)) {
+    s.dirty_regions.remove(&(rx, rz));
+    let path = region_path(dir, rx, rz);
+    let mut bytes = pack_dirty(s, rx, rz);
+    if let Some(older) = s.pending_files.get(&path) {
+        bytes = container::merge(bytes, older);
+    }
+    s.unjournaled.insert(path.clone());
+    if s.pending_files.insert(path.clone(), bytes).is_none() {
+        s.pending_order.push_back(path);
+    }
+}
+
+/// Packs up to `max` changed regions of the layer shown: all of them before leaving a dimension
+/// or layer.
+fn queue_dirty(s: &mut State, max: usize) {
     let Some(world) = s.world_key.clone() else { return };
     if s.dim.is_empty() {
         return;
     }
     let dir = dim_dir(&world, &s.dim, &s.view.layer_key());
-    let regions: Vec<(i32, i32)> = s.dirty_regions.drain().collect();
-    for (rx, rz) in regions {
-        let path = region_path(&dir, rx, rz);
-        let bytes = pack_dirty(s, rx, rz);
-        if s.pending_files.insert(path.clone(), bytes).is_none() {
-            s.pending_order.push_back(path);
-        }
+    let regions: Vec<(i32, i32)> = s.dirty_regions.iter().take(max).copied().collect();
+    for region in regions {
+        queue_region(s, &dir, region);
     }
 }
 
-/// Writes region files: one (the oldest queued, else a changed region of the layer shown) while
-/// playing, as every write costs the game's fsync on this thread; all of them with `all`
-/// (leaving the world). Then empties the migrated old-format files once nothing is left to save.
-fn save_regions(host: &dyn ClientHost, s: &mut State, all: bool) {
-    let Some(world) = s.world_key.clone() else { return };
-    if all {
-        queue_dirty(s);
+/// Saves the map during play. While the player moves about, only one journal segment a minute is
+/// written; the map files wait for a moment a hitch can't be seen (`quiet`).
+fn save_some(host: &dyn ClientHost, s: &mut State, quiet: bool) {
+    if !s.scanned {
+        s.scanned = true;
+        let mut found = Vec::new();
+        s.entries = find_loose(host, "worlds", &mut found);
+        if !found.is_empty() {
+            log::info!("chunkmap: {} map region files to move into containers ({} files in all)", found.len(), s.entries);
+        }
+        s.loose = found;
+        return;
     }
-    let mut writes = 0;
-    loop {
-        if !all && writes >= 1 {
-            return;
-        }
-        let (path, bytes) = if let Some(path) = s.pending_order.pop_front() {
-            let Some(bytes) = s.pending_files.remove(&path) else { continue };
-            (path, bytes)
-        } else if let Some(&(rx, rz)) = s.dirty_regions.iter().next() {
-            if s.dim.is_empty() {
-                break;
+    if !quiet && s.entries >= NEARLY_FULL && s.tick % ROOM_EVERY == 0 {
+        move_loose(host, s);
+        return;
+    }
+    if s.tick % PACK_EVERY == 0 {
+        queue_dirty(s, 1);
+    }
+    if quiet && s.tick >= s.blocked_until {
+        if host.is_paused() || s.tick % SCREEN_SAVE_EVERY == 0 {
+            // The region files of older versions first: that makes room when the limit is reached.
+            let wrote = match move_loose(host, s) {
+                Wrote::Nothing => write_pending(host, s),
+                wrote => wrote,
+            };
+            if wrote == Wrote::Failed {
+                s.blocked_until = s.tick + RETRY_AFTER;
             }
-            s.dirty_regions.remove(&(rx, rz));
-            let dir = dim_dir(&world, &s.dim, &s.view.layer_key());
-            (region_path(&dir, rx, rz), pack_dirty(s, rx, rz))
-        } else {
-            break;
-        };
-        let w0 = host.millis();
-        let ok = match ConfigPath::new(&path) {
-            Ok(p) => match host.data_files().write(&p, &bytes) {
-                Ok(()) => true,
-                Err(e) => {
-                    log::warn!("chunkmap: saving {path} failed: {e:?}");
-                    false
+            finish_saving(host, s, false);
+        }
+        return;
+    }
+    if s.unjournaled.is_empty() {
+        // The minute counts from the first change.
+        s.journal_tick = s.tick;
+    } else if s.tick - s.journal_tick >= JOURNAL_EVERY {
+        write_journal(host, s);
+    }
+}
+
+/// Saves everything on leaving the world: in the journal, with one write, then in the map files
+/// while the time lasts.
+fn save_all(host: &dyn ClientHost, s: &mut State) {
+    let t0 = host.millis();
+    queue_dirty(s, usize::MAX);
+    write_journal(host, s);
+    while host.millis() - t0 < LEAVE_BUDGET_MS && write_pending(host, s) == Wrote::Yes {}
+    if !s.unjournaled.is_empty() {
+        log::warn!("chunkmap: {} map regions could not be saved", s.unjournaled.len());
+    }
+    finish_saving(host, s, true);
+}
+
+/// Writes the container of the region that waited longest, with all that waits for it.
+fn write_pending(host: &dyn ClientHost, s: &mut State) -> Wrote {
+    let Some(path) = s.pending_order.front() else { return Wrote::Nothing };
+    let Some(path) = container::container_path(path) else {
+        // Not a region file's path: only a damaged journal could hold one.
+        let path = s.pending_order.pop_front().unwrap_or_default();
+        s.pending_files.remove(&path);
+        s.unjournaled.remove(&path);
+        return Wrote::Yes;
+    };
+    write_container(host, s, &path)
+}
+
+/// Moves the next region files of older versions into their container, from any world.
+fn move_loose(host: &dyn ClientHost, s: &mut State) -> Wrote {
+    let Some(path) = s.loose.pop() else { return Wrote::Nothing };
+    let Some(target) = container::container_path(&path) else { return Wrote::Yes };
+    let wrote = write_container(host, s, &target);
+    if wrote == Wrote::Yes {
+        let before = s.loose.len();
+        s.loose.retain(|p| container::container_path(p).as_ref() != Some(&target));
+        s.entries = s.entries.saturating_sub(before - s.loose.len());
+        if s.loose.is_empty() {
+            log::info!("chunkmap: the map region files are moved into containers");
+        }
+    } else {
+        // Not again this session: what the player explores comes first.
+        s.loose.clear();
+    }
+    wrote
+}
+
+/// Collects the region files under `folder`, and deletes the first format's emptied files.
+/// Returns how many files and folders there are.
+fn find_loose(host: &dyn ClientHost, folder: &str, found: &mut Vec<String>) -> usize {
+    let Ok(path) = ConfigPath::new(folder) else { return 0 };
+    let mut entries = 0;
+    let mut after: Option<String> = None;
+    while let Ok(page) = host.data_files().list(&path, after.as_deref(), 256) {
+        let Some(last) = page.last() else { break };
+        after = Some(last.name.clone());
+        entries += page.len();
+        for e in &page {
+            let path = format!("{folder}/{}", e.name);
+            if e.stat.kind == ConfigEntryKind::Folder {
+                entries += find_loose(host, &path, found);
+            } else if container::parse("t", &e.name).is_some() {
+                found.push(path);
+            } else if container::parse("r", &e.name).is_some() && e.stat.len <= 6 {
+                if let Ok(path) = ConfigPath::new(&path) {
+                    if host.data_files().delete(&path).is_ok() {
+                        entries -= 1;
+                    }
                 }
-            },
-            Err(e) => {
-                log::warn!("chunkmap: bad region path {path}: {e:?}");
-                false
             }
-        };
-        s.migration.wrote(&path, ok);
-        let ms = host.millis() - w0;
-        if ms > 5 && !all {
-            log::info!("chunkmap: region write ({} bytes) took {ms} ms", bytes.len());
         }
-        writes += 1;
+    }
+    entries
+}
+
+/// Writes a container file: what it holds, the region files of older versions that belong in it
+/// (deleted then) and the regions waiting to be saved. If it fails, all of them stay as they are.
+fn write_container(host: &dyn ClientHost, s: &mut State, target: &str) -> Wrote {
+    let files = host.data_files();
+    let failed = |e: &ConfigFileError| {
+        log::warn!("chunkmap: saving {target} failed: {e}");
+        Wrote::Failed
+    };
+    let file = match ConfigPath::new(target) {
+        Ok(file) => file,
+        Err(e) => return failed(&e),
+    };
+    let mut held: FxMap<String, Vec<u8>> = FxMap::default();
+    match files.read(&file) {
+        Ok(bytes) => match journal::decode(&bytes) {
+            Some(regions) => held.extend(regions),
+            None => log::warn!("chunkmap: {target} is damaged: written anew"),
+        },
+        Err(ConfigFileError::NotFound) => {}
+        Err(e) => return failed(&e),
+    }
+    let mut regions = Vec::new();
+    let mut waiting = Vec::new();
+    let mut loose = Vec::new();
+    for path in container::region_paths(target) {
+        let name = path.rsplit('/').next().unwrap_or_default().to_owned();
+        let mut bytes = s.pending_files.get(&path).cloned();
+        if bytes.is_some() {
+            waiting.push(path.clone());
+        }
+        if let Some(older) = held.remove(&name) {
+            bytes = Some(match bytes {
+                Some(newer) => container::merge(newer, &older),
+                None => older,
+            });
+        }
+        if let Ok(own) = ConfigPath::new(&path) {
+            match files.read(&own) {
+                Ok(older) => {
+                    bytes = Some(match bytes {
+                        Some(newer) => container::merge(newer, &older),
+                        None => older.clone(),
+                    });
+                    loose.push((own, older));
+                }
+                Err(ConfigFileError::NotFound) => {}
+                Err(e) => return failed(&e),
+            }
+        }
+        if let Some(bytes) = bytes {
+            regions.push((name, bytes));
+        }
+    }
+    let data = journal::encode(regions.iter().map(|(n, b)| (n.as_str(), b.as_slice())));
+    let mut wrote = files.write(&file, &data);
+    if matches!(wrote, Err(ConfigFileError::TooLarge)) && !loose.is_empty() {
+        // At the game's limit of files there is no room for one more: take two of the files it
+        // replaces away first, and put them back if that doesn't help.
+        let first = &loose[..loose.len().min(2)];
+        for (path, _) in first {
+            let _ = files.delete(path);
+        }
+        wrote = files.write(&file, &data);
+        if wrote.is_err() {
+            for (path, bytes) in first {
+                if let Err(e) = files.write(path, bytes) {
+                    log::warn!("chunkmap: putting {} back failed: {e}", path.as_str());
+                }
+            }
+        }
+    }
+    if let Err(e) = wrote {
+        for path in &waiting {
+            s.migration.wrote(path, false);
+        }
+        return failed(&e);
+    }
+    for (path, _) in &loose {
+        match files.delete(path) {
+            Ok(()) | Err(ConfigFileError::NotFound) => {}
+            // Harmless: the container's copy is read first.
+            Err(e) => log::warn!("chunkmap: deleting {} failed: {e}", path.as_str()),
+        }
+    }
+    for path in &waiting {
+        s.pending_files.remove(path);
+        s.unjournaled.remove(path);
+        s.migration.wrote(path, true);
+    }
+    s.pending_order.retain(|p| !waiting.contains(p));
+    Wrote::Yes
+}
+
+/// Once no region waits for its file: the journal and the migrated old files are done with.
+fn finish_saving(host: &dyn ClientHost, s: &mut State, all: bool) {
+    if !s.pending_order.is_empty() {
+        return;
+    }
+    if let Some(world) = s.world_key.clone() {
+        for n in std::mem::take(&mut s.segments) {
+            let path = ConfigPath::new(&format!("worlds/{world}/{}", journal::segment_name(n)));
+            if let Err(e) = path.and_then(|p| host.data_files().delete(&p)) {
+                // Harmless: its regions are older than their files, so it is skipped when read.
+                log::warn!("chunkmap: deleting journal segment {n} failed: {e:?}");
+            }
+        }
     }
     retire_legacy(host, s, all);
 }
 
-/// Empties the old-format files whose tiles are all written to new files now (a file can't be
-/// deleted). Only after every region write succeeded: after a failed one, the old files stay
+/// Writes the regions changed since the last segment into a new one, with one write.
+fn write_journal(host: &dyn ClientHost, s: &mut State) -> bool {
+    s.journal_tick = s.tick;
+    if s.unjournaled.is_empty() {
+        return true;
+    }
+    let Some(world) = s.world_key.clone() else { return false };
+    let t0 = host.millis();
+    let data = journal::encode(
+        s.unjournaled.iter().filter_map(|p| Some((p.as_str(), s.pending_files.get(p)?.as_slice()))),
+    );
+    let n = s.segments.iter().max().map_or(0, |n| n + 1);
+    let path = ConfigPath::new(&format!("worlds/{world}/{}", journal::segment_name(n)));
+    let write = || path.as_ref().map_err(Clone::clone).and_then(|p| host.data_files().write(p, &data));
+    let mut wrote = write();
+    // At the game's limit of files: moving older region files into a container makes room.
+    while matches!(wrote, Err(ConfigFileError::TooLarge))
+        && host.millis() - t0 < LEAVE_BUDGET_MS
+        && move_loose(host, s) == Wrote::Yes
+    {
+        wrote = write();
+    }
+    if let Err(e) = wrote {
+        log::warn!("chunkmap: writing journal segment {n} failed: {e:?}");
+        return false;
+    }
+    log::info!(
+        "chunkmap: {} map regions saved to journal segment {n} ({} bytes) in {} ms",
+        s.unjournaled.len(),
+        data.len(),
+        host.millis() - t0
+    );
+    s.segments.push(n);
+    s.unjournaled.clear();
+    true
+}
+
+/// Reads back what the last visit left in the journal: those regions wait for their files again.
+fn load_journal(host: &dyn ClientHost, s: &mut State) {
+    let Some(world) = s.world_key.clone() else { return };
+    let base = format!("worlds/{world}");
+    let Ok(folder) = ConfigPath::new(&base) else { return };
+    let files = host.data_files();
+    let mut found = Vec::new();
+    let mut after: Option<String> = None;
+    while let Ok(page) = files.list(&folder, after.as_deref(), 256) {
+        let Some(last) = page.last() else { break };
+        after = Some(last.name.clone());
+        found.extend(page.iter().filter_map(|e| Some((journal::segment_number(&e.name)?, e.stat.modified_millis))));
+    }
+    // Oldest first: a later segment's regions replace an earlier one's.
+    found.sort_unstable();
+    let inside = format!("{base}/");
+    for (n, written) in found {
+        s.segments.push(n);
+        let path = ConfigPath::new(&format!("{base}/{}", journal::segment_name(n)));
+        let Some(entries) = path.and_then(|p| files.read(&p)).ok().and_then(|b| journal::decode(&b)) else {
+            log::warn!("chunkmap: journal segment {n} can't be read: skipped");
+            continue;
+        };
+        for (path, bytes) in entries {
+            let Some(file) = container::container_path(&path).and_then(|p| ConfigPath::new(&p).ok()) else {
+                continue;
+            };
+            // A container written after the segment took all that waited then.
+            let newer = files.stat(&file).ok().flatten().is_some_and(|f| f.modified_millis > written);
+            if newer || !path.starts_with(&inside) {
+                continue;
+            }
+            if s.pending_files.insert(path.clone(), bytes).is_none() {
+                s.pending_order.push_back(path);
+            }
+        }
+    }
+    if !s.segments.is_empty() {
+        log::info!(
+            "chunkmap: {} map regions read back from {} journal segments",
+            s.pending_order.len(),
+            s.segments.len()
+        );
+    }
+}
+
+/// Deletes the old-format files whose tiles are all written to new files now. Only after every region write succeeded: after a failed one, the old files stay
 /// as they are and migrate again on the next visit.
 fn retire_legacy(host: &dyn ClientHost, s: &mut State, all: bool) {
-    if s.load_queue.iter().any(|q| q.3) || s.migration.failed() {
+    if s.load_queue.iter().any(|q| q.3 == Format::Old) || s.migration.failed() {
         return;
     }
     let mut ready = s.migration.take_ready();
@@ -733,12 +1048,10 @@ fn retire_legacy(host: &dyn ClientHost, s: &mut State, all: bool) {
     }
     for old in ready {
         let Ok(path) = ConfigPath::new(&old) else { continue };
-        let mut empty = REGION_MAGIC.to_vec();
-        empty.extend_from_slice(&[0, 0]);
-        match host.data_files().write(&path, &empty) {
-            Ok(()) => log::info!("chunkmap: migrated {old} to 8x8 region files"),
+        match host.data_files().delete(&path) {
+            Ok(()) => log::info!("chunkmap: migrated {old}"),
             Err(e) => {
-                log::warn!("chunkmap: emptying {old} failed: {e:?}");
+                log::warn!("chunkmap: deleting {old} failed: {e:?}");
                 if !all {
                     s.migration.retry(old);
                 }
@@ -750,7 +1063,7 @@ fn retire_legacy(host: &dyn ClientHost, s: &mut State, all: bool) {
 /// A CMR2 region (magic, count, then index + 1536 tile bytes each) packed: CMR3, count, the
 /// indexes, then every tile's bytes split into six planes of 256 (r, g, b, height lo, height hi,
 /// depth), the whole stream PackBits-coded. Map tiles have long runs (water, heights, depths).
-fn pack_region(raw: &[u8]) -> Vec<u8> {
+pub(crate) fn pack_region(raw: &[u8]) -> Vec<u8> {
     let count = u16::from_le_bytes([raw[4], raw[5]]) as usize;
     let mut idx = Vec::with_capacity(count);
     let mut planes = Vec::with_capacity(count * TILE_BYTES);
@@ -795,7 +1108,7 @@ fn pack_region(raw: &[u8]) -> Vec<u8> {
 }
 
 /// The CMR2 bytes of a packed region, or none when it is damaged.
-fn unpack_region(packed: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn unpack_region(packed: &[u8]) -> Option<Vec<u8>> {
     let count = u16::from_le_bytes([*packed.get(4)?, *packed.get(5)?]) as usize;
     let idx = packed.get(6..6 + count)?;
     let want = count * TILE_BYTES;
@@ -837,6 +1150,7 @@ fn load_regions(host: &dyn ClientHost, s: &mut State) {
     s.tiles.clear();
     s.dirty_regions.clear();
     s.load_queue.clear();
+    s.loaded.clear();
     s.from_server.clear();
     let Some(world) = s.world_key.clone() else { return };
     let dir = dim_dir(&world, &s.dim, &s.view.layer_key());
@@ -850,36 +1164,31 @@ fn load_regions(host: &dyn ClientHost, s: &mut State) {
         }
         after = page.last().map(|e| e.name.clone());
         for entry in page {
-            let parts: Vec<&str> = entry.name.split('.').collect();
-            if parts.len() != 4 || parts[3] != "bin" || (parts[0] != "r" && parts[0] != "t") {
-                continue;
+            // A migrated old file that could only be emptied is 6 bytes.
+            let kinds = [("p", Format::Container), ("t", Format::Region), ("r", Format::Old)];
+            for (kind, format) in kinds {
+                if let Some((x, z)) = container::parse(kind, &entry.name) {
+                    if format != Format::Old || entry.stat.len > 6 {
+                        s.load_queue.push((x, z, format!("{dir}/{}", entry.name), format));
+                    }
+                }
             }
-            // A migrated (emptied) old file is 6 bytes.
-            if parts[0] == "r" && entry.stat.len <= 6 {
-                continue;
-            }
-            let (Ok(rx), Ok(rz)) = (parts[1].parse::<i32>(), parts[2].parse::<i32>()) else { continue };
-            s.load_queue.push((rx, rz, format!("{dir}/{}", entry.name), parts[0] == "r"));
         }
     }
-    // Files still waiting to be written are read from the queue.
-    let prefix = format!("{dir}/t.");
+    // Regions still waiting to be written are read from memory.
+    let prefix = format!("{dir}/");
     for path in &s.pending_order {
-        let Some(rest) = path.strip_prefix(&prefix) else { continue };
-        let parts: Vec<&str> = rest.split('.').collect();
-        if parts.len() != 3 || s.load_queue.iter().any(|q| &q.2 == path) {
-            continue;
-        }
-        if let (Ok(rx), Ok(rz)) = (parts[0].parse::<i32>(), parts[1].parse::<i32>()) {
-            s.load_queue.push((rx, rz, path.clone(), false));
+        let Some((rx, rz)) = path.strip_prefix(&prefix).and_then(|n| container::parse("t", n)) else { continue };
+        if !s.load_queue.iter().any(|q| &q.2 == path) {
+            s.load_queue.push((rx, rz, path.clone(), Format::Region));
         }
     }
-    // Popped from the end: new files first, each kind nearest first (in its own region size).
+    // Popped from the end: each format in turn, nearest first (in its own file size).
     let (px, pz) = (s.pos[0] as i32 >> 4, s.pos[2] as i32 >> 4);
-    s.load_queue.sort_by_key(|(x, z, _, old)| {
-        let shift = if *old { 5 } else { REGION_SHIFT };
+    s.load_queue.sort_by_key(|(x, z, _, format)| {
+        let shift = if *format == Format::Region { REGION_SHIFT } else { 5 };
         let d = (x - (px >> shift)).abs().max((z - (pz >> shift)).abs());
-        std::cmp::Reverse((*old, d))
+        std::cmp::Reverse((*format, d))
     });
 }
 
@@ -889,10 +1198,30 @@ fn load_some(host: &dyn ClientHost, s: &mut State) {
     let mut first = true;
     while first || host.millis() - t0 < FILE_BUDGET_MS {
         first = false;
-        let Some((rx, rz, path_s, old)) = s.load_queue.pop() else { return };
-        let bytes = match s.pending_files.get(&path_s) {
-            Some(b) => b.clone(),
-            None => {
+        let Some((rx, rz, path_s, format)) = s.load_queue.pop() else { return };
+        if format == Format::Container {
+            // Its regions come next, one by one.
+            let Ok(path) = ConfigPath::new(&path_s) else { continue };
+            let Some(regions) = host.data_files().read(&path).ok().and_then(|b| journal::decode(&b)) else {
+                log::warn!("chunkmap: {path_s} can't be read");
+                continue;
+            };
+            let dir = path_s.rsplit_once('/').map_or("", |d| d.0);
+            for (name, bytes) in regions {
+                let Some((x, z)) = container::parse("t", &name) else { continue };
+                let path = format!("{dir}/{name}");
+                s.load_queue.push((x, z, path.clone(), Format::Region));
+                s.loaded.insert(path, bytes);
+            }
+            continue;
+        }
+        let old = format == Format::Old;
+        let loaded = s.loaded.remove(&path_s);
+        let bytes = match (s.pending_files.get(&path_s), loaded) {
+            (Some(newer), Some(older)) => container::merge(newer.clone(), &older),
+            (Some(b), None) => b.clone(),
+            (None, Some(b)) => b,
+            (None, None) => {
                 let Ok(path) = ConfigPath::new(&path_s) else { continue };
                 let Ok(bytes) = host.data_files().read(&path) else { continue };
                 bytes
@@ -1028,18 +1357,18 @@ pub fn logging_out(host: &mut dyn ClientHost) {
     let mut g = STATE.lock().unwrap();
     if let Some(s) = g.as_mut() {
         let t0 = host.millis();
-        let n = s.pending_order.len() + s.dirty_regions.len();
-        save_regions(&*host, s, true);
-        log::info!("chunkmap: saved {n} map regions on leaving in {} ms", host.millis() - t0);
-        if let Some(text) = crate::logbuf::take() {
-            if let Ok(path) = ConfigPath::new("log.txt") {
-                let _ = host.data_files().write(&path, text.as_bytes());
-            }
-        }
+        // The short ones first: the map may take the time there is.
         save_waypoints(&*host, s);
         if s.structures_dirty {
             save_structures(&*host, s);
         }
+        let n = s.pending_order.len() + s.dirty_regions.len();
+        save_all(&*host, s);
+        log::info!(
+            "chunkmap: saved {n} map regions on leaving in {} ms ({} left in the journal)",
+            host.millis() - t0,
+            s.pending_order.len()
+        );
     }
     *g = None;
 }
@@ -1111,6 +1440,7 @@ pub fn tick(host: &mut dyn ClientHost) {
             s.world_key = Some(key);
             load_waypoints(&*host, s);
             load_structures(&*host, s);
+            load_journal(&*host, s);
         }
     }
 
@@ -1128,7 +1458,7 @@ pub fn tick(host: &mut dyn ClientHost) {
             .map(|d| d.to_string())
             .unwrap_or_else(|| host.dimension().to_owned());
         if dim != s.dim && s.world_key.is_some() {
-            queue_dirty(s);
+            queue_dirty(s, usize::MAX);
             s.dim = dim;
             s.claimed.clear();
             s.forced.clear();
@@ -1256,7 +1586,7 @@ pub fn tick(host: &mut dyn ClientHost) {
     // The map layer: switch the tiles over when it changes, and tell the server.
     let want = wanted_view(s, &cfg);
     if want != s.view {
-        queue_dirty(s);
+        queue_dirty(s, usize::MAX);
         log::info!("chunkmap: map layer {:?} -> {:?}", s.view, want);
         s.view = want;
         s.layer_v += 1;
@@ -1374,20 +1704,21 @@ pub fn tick(host: &mut dyn ClientHost) {
     }
     let t1 = host.millis();
 
-    // Save now and then.
+    // Save now and then. Behind another screen than the map, or paused, nobody sees a hitch.
+    let quiet = host.is_paused() || (!s.map_open && host.current_screen().is_some());
     if !s.load_queue.is_empty() {
         load_some(&*host, s);
-    } else if s.tick % SAVE_EVERY == 0
-        && (!s.pending_order.is_empty() || !s.dirty_regions.is_empty() || s.migration.pending() > 0)
-    {
-        save_regions(&*host, s, false);
+    } else {
+        save_some(&*host, s, quiet);
     }
     if s.structures_dirty && s.tick % 100 == 0 {
         save_structures(&*host, s);
     }
     let t2 = host.millis();
-    s.slowest = s.slowest.max(t2 - tc);
-    if t2 - tc > 10 {
+    if !quiet {
+        s.slowest = s.slowest.max(t2 - tc);
+    }
+    if t2 - tc > 10 && !quiet {
         log::warn!(
             "chunkmap: slow client tick: colours {} ms, image {} ms, files {} ms ({} chunks, {} files queued)",
             t0 - tc,
@@ -1417,13 +1748,6 @@ pub fn tick(host: &mut dyn ClientHost) {
     }
     if s.waypoints_dirty {
         save_waypoints(&*host, s);
-    }
-    if s.tick % 20 == 0 {
-        if let Some(text) = crate::logbuf::take() {
-            if let Ok(path) = ConfigPath::new("log.txt") {
-                let _ = host.data_files().write(&path, text.as_bytes());
-            }
-        }
     }
 }
 

@@ -1,8 +1,8 @@
-//! Moving explored tiles out of the old 32 × 32 region files (`r.*.bin`) into the 8 × 8 ones
-//! (`t.*.bin`), kept free of the game API so the order can be unit tested.
+//! Moving explored tiles out of the old 32 × 32 region files (`r.*.bin`) into 8 × 8 regions
+//! (now stored in container files), kept free of the game API so the order can be unit tested.
 //!
-//! An old file is emptied only once every new region file holding its tiles has been written
-//! successfully. If any region write fails this session, no old file is emptied at all: its tiles
+//! An old file is deleted only once every new region holding its tiles has been written
+//! successfully. If any region write fails this session, no old file is deleted at all: its tiles
 //! are still there to migrate again on the next visit.
 
 use std::collections::BTreeSet;
@@ -75,6 +75,7 @@ impl Migration {
         self.legacy.push(Legacy { path, waiting: BTreeSet::new() });
     }
 
+    #[cfg(test)]
     pub fn pending(&self) -> usize {
         self.legacy.len()
     }

@@ -17,6 +17,8 @@ mod blockcolor;
 mod client;
 mod colors;
 mod config;
+mod container;
+mod journal;
 mod migrate;
 mod net;
 mod png;
@@ -33,7 +35,6 @@ struct ChunkMap;
 #[mod_api::horizon_mod]
 impl Hooks for ChunkMap {
     fn register(&self, r: &mut dyn Registrar, _cx: &RegistrationContext) {
-        logbuf::init();
         let key = |id: &str, default: &str, label: &str| {
             KeyRegistration::new(id, default)
                 .label(label)
@@ -160,56 +161,5 @@ impl Hooks for ChunkMap {
 
     fn screen_closing(&self, host: &dyn ClientHost, _event: &mut ScreenClosingEvent<'_>) {
         client::screen_closing(host);
-    }
-}
-
-/// The wasm guest has no logger of its own: lines are kept here and written by the client tick to
-/// `horizon-mod-data/chunkmap/log.txt` (the last 400 lines of this session).
-pub mod logbuf {
-    use std::sync::Mutex;
-
-    pub static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    pub static DIRTY: Mutex<bool> = Mutex::new(false);
-
-    struct Logger;
-
-    impl log::Log for Logger {
-        fn enabled(&self, m: &log::Metadata) -> bool {
-            m.level() <= log::Level::Info
-        }
-        fn log(&self, r: &log::Record) {
-            if !self.enabled(r.metadata()) {
-                return;
-            }
-            if let Ok(mut l) = LINES.lock() {
-                l.push(format!("[{}] {}", r.level(), r.args()));
-                let n = l.len();
-                if n > 400 {
-                    l.drain(..n - 400);
-                }
-            }
-            if let Ok(mut d) = DIRTY.lock() {
-                *d = true;
-            }
-        }
-        fn flush(&self) {}
-    }
-
-    static LOGGER: Logger = Logger;
-
-    pub fn init() {
-        if log::set_logger(&LOGGER).is_ok() {
-            log::set_max_level(log::LevelFilter::Info);
-        }
-    }
-
-    /// The text to write, when there are new lines.
-    pub fn take() -> Option<String> {
-        let mut d = DIRTY.lock().ok()?;
-        if !*d {
-            return None;
-        }
-        *d = false;
-        Some(LINES.lock().ok()?.join("\n"))
     }
 }

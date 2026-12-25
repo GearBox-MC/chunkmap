@@ -33,6 +33,18 @@ Find **Chunk Map** on the Mods page of the Horizon launcher (Horizon's registry)
 repository's [releases](../../releases), put it in your instance's `horizon-mods/` folder and add
 `mod.chunkmap:true` to `horizon-mods.txt`. Each release names the Horizon Nightly build it was made for.
 
+## Changes in 0.3.0
+
+- Saving the map no longer causes a stutter every two seconds: during play it is saved once a minute in one write, and
+  the map files themselves are written while the game is paused or a screen is open. After a crash, what the last
+  minute's save held is read back.
+- Map files hold 32 × 32 chunks instead of 8 × 8. The game allows a mod 4096 files, which exploring some 8000 × 8000
+  blocks used up; after that new areas were not saved.
+- Your explored map is moved to the new files by itself, in every world; an old file is deleted only after the new one
+  was written. **0.2.1 and older can't read the new files**, so back up `horizon-mod-data/chunkmap/` if you may go back.
+- Leaving a world with much left to save could stop the mod before the map and waypoints were saved. Fixed.
+- Built for Horizon Nightly 2026-12-25 (0342a42, Minecraft 26.4.1).
+
 ## Changes in 0.2.1
 
 - Rebuilt for Horizon Nightly 2026-12-06 (11cd443): 0.2.0 no longer loads there (`Backend::level_datapack_read`
@@ -60,13 +72,12 @@ are forced again (and tick) once that level is open, for example when someone go
 
 ```sh
 cargo install --locked --git https://github.com/horizon-rust/horizon --rev <build> cargo-horizon-mod
-HORIZON_SDK_BASE=https://dl.playhorizon.dev cargo horizon-mod build --wasm      # → target/horizon-mod/chunkmap.hmod
+cargo horizon-mod build --wasm      # → target/horizon-mod/chunkmap.hmod
 cargo test --lib                    # the claim, quota, cooldown and map-file migration rules
 ```
 
 `Cargo.toml` pins the Horizon SDK build (`[package.metadata.horizon] sdk`); `cargo horizon-mod update --horizon <build>`
-moves it to another Nightly. `HORIZON_SDK_BASE` reads the signed SDK from Horizon's download mirror; the tool checks
-its signature as usual.
+moves it to another Nightly.
 
 ## License
 
