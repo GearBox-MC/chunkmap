@@ -312,6 +312,11 @@ struct State {
     /// Region files of their own still on disk, in any world, to move into containers, and how
     /// many files and folders there were in all; looked for once a session.
     scanned: bool,
+    scan_pages: Vec<(String, Option<String>)>,
+    scan_calls: usize,
+    scan_retries: usize,
+    scan_missed: usize,
+    scan_peak_ms: u64,
     loose: Vec<String>,
     entries: usize,
     /// No map file is written before this tick (the last write failed).
@@ -729,14 +734,8 @@ fn queue_dirty(s: &mut State, max: usize) {
 /// written; the map files wait for a moment a hitch can't be seen (`quiet`).
 fn save_some(host: &dyn ClientHost, s: &mut State, quiet: bool) {
     if !s.scanned {
-        s.scanned = true;
-        let mut found = Vec::new();
-        s.entries = find_loose(host, "worlds", &mut found);
-        if !found.is_empty() {
-            log::info!("chunkmap: {} map region files to move into containers ({} files in all)", found.len(), s.entries);
-        }
-        s.loose = found;
-        return;
+        scan_page(host, s);
+        // Saving and journaling still run as normal during long scans.
     }
     if !quiet && s.entries >= NEARLY_FULL && s.tick % ROOM_EVERY == 0 {
         move_loose(host, s);
@@ -795,6 +794,7 @@ fn write_pending(host: &dyn ClientHost, s: &mut State) -> Wrote {
 
 /// Moves the next region files of older versions into their container, from any world.
 fn move_loose(host: &dyn ClientHost, s: &mut State) -> Wrote {
+    if !s.scanned { return Wrote::Nothing; }
     let Some(path) = s.loose.pop() else { return Wrote::Nothing };
     let Some(target) = container::container_path(&path) else { return Wrote::Yes };
     let wrote = write_container(host, s, &target);
@@ -812,32 +812,62 @@ fn move_loose(host: &dyn ClientHost, s: &mut State) -> Wrote {
     wrote
 }
 
-/// Collects the region files under `folder`, and deletes the first format's emptied files.
-/// Returns how many files and folders there are.
-fn find_loose(host: &dyn ClientHost, folder: &str, found: &mut Vec<String>) -> usize {
-    let Ok(path) = ConfigPath::new(folder) else { return 0 };
-    let mut entries = 0;
-    let mut after: Option<String> = None;
-    while let Ok(page) = host.data_files().list(&path, after.as_deref(), 256) {
-        let Some(last) = page.last() else { break };
-        after = Some(last.name.clone());
-        entries += page.len();
-        for e in &page {
-            let path = format!("{folder}/{}", e.name);
-            if e.stat.kind == ConfigEntryKind::Folder {
-                entries += find_loose(host, &path, found);
-            } else if container::parse("t", &e.name).is_some() {
-                found.push(path);
-            } else if container::parse("r", &e.name).is_some() && e.stat.len <= 6 {
-                if let Ok(path) = ConfigPath::new(&path) {
-                    if host.data_files().delete(&path).is_ok() {
-                        entries -= 1;
+/// Horizon Infinity: keep the original migration rules but visit one page per tick.
+/// A large collection of other worlds must not consume the current hook budget.
+fn scan_page(host: &dyn ClientHost, s: &mut State) {
+    const PAGE: usize = 16;
+    if s.scan_calls == 0 {
+        s.scan_pages.push(("worlds".into(), None));
+    }
+    let start = host.millis();
+    if let Some((folder, after)) = s.scan_pages.pop() {
+        s.scan_calls += 1;
+        match ConfigPath::new(&folder).and_then(|path| host.data_files().list(&path, after.as_deref(), PAGE as _)) {
+            Err(ConfigFileError::NotFound) => { s.scan_retries = 0; }
+            Err(err) => {
+                if s.scan_retries < 2 {
+                    s.scan_retries += 1;
+                    s.scan_pages.push((folder, after));
+                } else {
+                    s.scan_missed += 1;
+                    s.scan_retries = 0;
+                    log::warn!("chunkmap: incomplete folder scan after retries: {err:?}");
+                }
+            }
+            Ok(page) => {
+                s.scan_retries = 0;
+                if let Some(last) = page.last() {
+                    // An API page can be short. An empty page means the directory is done.
+                    s.scan_pages.push((folder.clone(), Some(last.name.clone())));
+                }
+                s.entries += page.len();
+                for e in &page {
+                    let path = format!("{folder}/{}", e.name);
+                    if e.stat.kind == ConfigEntryKind::Folder {
+                        s.scan_pages.push((path, None));
+                    } else if container::parse("t", &e.name).is_some() {
+                        s.loose.push(path);
+                    } else if container::parse("r", &e.name).is_some() && e.stat.len <= 6 {
+                        if let Ok(path) = ConfigPath::new(&path) {
+                            if host.data_files().delete(&path).is_ok() {
+                                s.entries -= 1;
+                            }
+                        }
                     }
                 }
             }
         }
     }
-    entries
+    s.scan_peak_ms = s.scan_peak_ms.max((host.millis() - start) as u64);
+    if s.scan_pages.is_empty() {
+        s.scanned = true;
+        if s.scan_missed > 0 {
+            log::warn!("chunkmap: folder scan incomplete: {} pages skipped", s.scan_missed);
+            return;
+        }
+        log::info!("chunkmap: folder scan ready: {} entries, {} pages, longest {} ms, {} loose files left",
+            s.entries, s.scan_calls, s.scan_peak_ms, s.loose.len());
+    }
 }
 
 /// Writes a container file: what it holds, the region files of older versions that belong in it
